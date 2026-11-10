@@ -10,14 +10,15 @@
 
 [FLOW.md](../FLOW.md) 的 **②③⑦**，以及 ⑤ 上的预算与超时。
 
-前置：03 段（预算挂在同一个执行入口上）。解锁：05 段的 Run/Step 记录（Trace 就是它的数据来源）。
+前置：03 段（超时/重复检测挂在同一个执行入口上）。解锁：05 段的 Run/Step 记录（Trace 就是它的数据来源）。
 
 ```text
-② ContextBuilder  组消息、截断、过滤  ← 本段新建
-③ 请求模型        httpx + 四类错误    ← 本段重写
-⑦ Trace           每次 step 落一条     ← 本段新建
-⑤ 预算/超时/重复  挂在 executor 上     ← 本段加强
-   流式解析        NDJSON 三层          ← 本段新建
+② ContextBuilder  组消息、截断、过滤      ← 本段新建
+③ 请求模型        httpx + 四类错误        ← 本段重写（已完成）
+⑦ Trace           每次 step 落一条         ← 本段新建
+⑤ 超时/重复/结果校验  挂在 executor        ← 本段加强
+   预算（max_steps/deadline）挂在 Loop    ← 本段加强
+   流式解析        NDJSON 三层              ← 本段新建
 ```
 
 ---
@@ -29,9 +30,26 @@
 | `packages/llm/client.py` | httpx 非流式 + 四类错误分类 | ✅ httpx `AsyncClient` + 四类错误已落地 |
 | `packages/llm/context.py` | ContextBuilder：组装、截断、预算 | ❌ 未实现 |
 | `packages/llm/streaming.py` | NDJSON 解析 | ❌ 空桩（1 行 docstring） |
-| `tools/executor.py` | 预算、超时、重复检测 | ⚠️ 四道闸门已接；缺工具级超时、重复检测、结果 schema 校验 |
+| `tools/executor.py` | 预算、超时、重复检测 | ⚠️ 四道闸门已接；`ToolSpec.timeout_s` 定义了但**没人用**；缺重复检测、结果 schema 校验 |
 | `packages/core/trace.py` | TraceWriter | ❌ 未实现 |
 | `packages/core/logging.py` | `scrub` / `JsonFormatter` | ✅ 已有，**但 `configure_logging()` 零调用** |
+
+### 代码索引（按代码库现状，2026-10-29 核对）
+
+| 能力 | 位置 |
+|---|---|
+| 异步请求 + 连接池 | `packages/llm/client.py::create_model_client`（`trust_env=False`：回环不走代理，也避开 `NO_PROXY` 里 `[::1]` 的解析问题） |
+| 四类错误分类 | `packages/llm/client.py::_request_message` |
+| 请求体组装 | `packages/llm/client.py::call_model`（`stream: False`；`options` 目前只有 `{"temperature": 0}`） |
+| Loop 状态机 | `packages/app/agent.py::Phase` + `_ALLOWED` 转移表 |
+| 预算检查点 | `packages/app/agent.py::_request_model`（只有 `step_index >= max_steps`） |
+| 工具分发 + evidence | `packages/app/agent.py::_dispatch_tools` / `_evidence` |
+| 执行四道闸门 | `tools/executor.py::execute_tool`：schema → 登记（`ToolSpec`）→ 资源 → 策略 |
+| schema / 规格表 | `tools/registry.py::validate_tool_arguments` / `build_toolspecs` / `resource_args` |
+| 风险策略 | `packages/security/policy.py::check_policy`（L2 及以上在 06 段前一律拒） |
+| 资源解析与越界 | `packages/security/resources.py` |
+| 脱敏 | `packages/core/logging.py::scrub` |
+| 结构化停止 | `packages/app/agent.py::LoopStopped` + `run()` 的返回值 |
 
 ### 当前的真实状态（2026-10-29 核对）
 
@@ -76,16 +94,19 @@
 
 | # | 任务 | 主要在哪个文件 | 验收 |
 |---|---|---|---|
-| 1 | 加 `LOOP_DEADLINE_S` / `LLM_MAX_STEPS` / `TOOL_TIMEOUT_S`，同步 `.env.example` | `packages/core/config.py` | `selftest` 配置对齐通过（当前 37 键，加 3 项后变 40） |
+| 1 | 加 `LOOP_DEADLINE_S` / `LLM_MAX_STEPS`，同步 `.env.example`（`TOOL_TIMEOUT_S` **不用加**，直接用现成的 `ToolSpec.timeout_s`） | `packages/core/config.py` | `selftest` 配置对齐通过（当前 37 键，加 2 项变 39） |
 | 2 | TraceWriter + `Null/Jsonl/Memory` 三实现 | `packages/core/trace.py` | 新增 `tests/test_trace.py`（脱敏、seq、与 evidence 一致） |
 | 3 | deadline + 重复检测 + trace 接线 | `packages/app/agent.py` | 扩展 `tests/test_loop_transitions.py`；新增 `tests/test_duplicate_calls.py` |
-| 4 | `num_ctx` / `think` 进请求体；成功路径留原始报文 | `packages/llm/client.py` | `tests/test_llm_client.py` |
-| 5 | 接 `configure_logging()` | `packages/app/agent.py::run` | 日志是 JSON 行、走 stderr、无明文 |
-| 6 | ContextBuilder | `packages/llm/context.py` | 新增 `tests/test_context_builder.py`（无孤儿 tool 消息） |
-| 7 | NDJSON 三层解析 | `packages/llm/streaming.py` | 新增 `tests/test_streaming.py`（5 种切块） |
-| 8 | 补本文末尾「本人记录」 | 本文 | 五道自检题能指着代码回答 |
+| 4 | 工具级超时（用 `spec.timeout_s`，别再定义新配置）+ 结果 schema 校验 | `tools/executor.py` | 扩展 `tests/test_executor_edges.py` |
+| 5 | `num_ctx` / `think` 进请求体；成功路径留原始报文 | `packages/llm/client.py` | 扩展 `tests/test_llm_client.py`（断言 `options` 与成功路径报文） |
+| 6 | 接 `configure_logging()` | `packages/app/agent.py::run` | 日志是 JSON 行、走 stderr、无明文 |
+| 7 | ContextBuilder | `packages/llm/context.py` | 新增 `tests/test_context_builder.py`（无孤儿 tool 消息） |
+| 8 | NDJSON 三层解析 | `packages/llm/streaming.py` | 新增 `tests/test_streaming.py`（5 种切块） |
+| 9 | 补本文末尾「本人记录」 | 本文 | 五道自检题能指着代码回答 |
 
 > 先做 1、2：`Settings` 加字段不同步 `.env.example` 会让 `selftest` 直接红；Trace 是 05 段 `agent_steps/tool_calls/llm_calls` 的唯一数据来源。
+>
+> 当前基线（改动前对照用）：`pytest` **174 passed, 6 skipped**；`selftest --stage V1 --strict` **10 项全过**；`ruff check .` **All checks passed**。
 
 ---
 
@@ -189,9 +210,11 @@ if not isinstance(message, dict):
     raise LLMParseError(response.text, detail="missing message field")
 ```
 
-证据：`tests/test_loop_llm_failures.py` 参数化四例，`run()` 返回 `status="failed"`、`reason` 分别是 `llm_connection_error / llm_timeout / llm_http_404 / llm_parse_error`，不抛裸异常。
+证据：client 层由 `tests/test_llm_client.py` 覆盖（成功 + 四类失败 + 状态码 + 缺 `message` 字段）；Loop 层由 `tests/test_loop_llm_failures.py` 参数化四例，断言 `run()` 返回 `status="failed"`、`reason` 分别是 `llm_connection_error / llm_timeout / llm_http_404 / llm_parse_error`，不抛裸异常。
 
-**还差一半**：失败路径带了 `response.text`，**成功路径的原始报文没留**。这是剩余任务第 4 项。
+**还差一半**：失败路径带了 `response.text`，**成功路径的原始报文没留**。这是剩余任务第 5 项。
+
+另外一个已经踩过的坑：`httpx.AsyncClient` 默认 `trust_env=True`，会把回环请求交给 `HTTP_PROXY`，还会在解析 `NO_PROXY` 里的 `[::1]` 时抛 `InvalidURL`。所以 `create_model_client()` 固定 `trust_env=False`，**新写任何模型/HTTP 客户端都要沿用**。
 
 验证四种失败都能分别复现（`run` 只接受 `--question`，切换后端靠环境变量覆盖 `Settings`）：
 
@@ -200,7 +223,7 @@ if not isinstance(message, dict):
 OLLAMA_BASE_URL=http://127.0.0.1:9 .venv/bin/python -m packages.app run --question '算 file_002 的摘要'
 # 404：模型名不存在
 CONTROLLER_MODEL=no-such-model .venv/bin/python -m packages.app run --question '算 file_002 的摘要'
-# 解析失败：端点指到一个返回 HTML 的地址
+# 解析失败：先在另一个终端 python3 -m http.server 8080，再指向它（返回 HTML 而不是 JSON）
 OLLAMA_BASE_URL=http://127.0.0.1:8080 .venv/bin/python -m packages.app run --question '算 file_002 的摘要'
 ```
 
@@ -286,6 +309,17 @@ run_start → step(模型请求, 耗时, tokens) → tool_call(名字, 参数has
 
 **事件字段最小集**：`trace_version / seq / run_id / kind / ts / step_index / attempt / tool_name / call_id / outcome / duration_ms / error_type / arguments_hash / result_ref`。字段名要和 05 段的表列（`agent_runs/agent_steps/tool_calls/llm_calls`）对齐，05 段只需要换个 sink。
 
+`outcome` 不能凭空写，要从现有的 `ToolResult` 映射过来（`error` 是机器码，见 `tools/executor.py::_fail`）：
+
+| `ToolResult.error`（机器码） | `outcome` |
+|---|---|
+| `permission_denied` | `denied` |
+| `unknown_tool` / `invalid_arguments` / `missing_arguments` | `failed`（`invalid_*` 也可细分，别混进 denied） |
+| `tool_execution_failed` / `invalid_tool_output` / `tool_error` | `failed` |
+| （`ToolTimeoutError`，尚未抛） | `timeout` |
+| `success=True`（含空结果） | `ok` |
+| `asyncio.CancelledError` | **不记**，继续向上传播 |
+
 ### 步骤 5 实现 NDJSON ❌ 未开始
 
 ```python
@@ -331,6 +365,8 @@ for c in cases:
 6. **把 `LLM_NUM_CTX` 当 Loop 总预算。** 它是单次请求的窗口。
 7. **重试包括写操作。** `read_only=False` 的工具 `retry` 必须为 0（契约里已有守卫）。
 8. **Trace 里记了工具参数原文。** 参数里可能有路径、key_id，甚至（早期实现里）口令。用 `scrub`。
+9. **为工具超时又加一个配置项。** `ToolSpec.timeout_s` 已经存在（默认 30s，`build_toolspecs` 没填就从默认走），executor 直接用它，不要再造 `TOOL_TIMEOUT_S`。
+10. **把 `evidence.error` 当异常类名。** 它是机器码（`permission_denied` / `unknown_tool` …），`_ERROR_TYPES` 只映射 3 个 code，其余由调用点显式传 `error_type`。写 Trace 时按机器码映射 `outcome`，不要 `str(type(exc))`。
 
 ---
 
