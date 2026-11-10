@@ -24,30 +24,68 @@
 
 ## 要写的代码
 
-| 文件 | 职责 | 现状 |
+| 文件 | 职责 | 现状（2026-10-29） |
 |---|---|---|
-| `packages/llm/client.py` | httpx 非流式 + 四类错误分类 | ⚠️ 用 urllib，无分类 |
-| `packages/llm/context.py` | ContextBuilder：组装、截断、预算 | ❌ 新建 |
+| `packages/llm/client.py` | httpx 非流式 + 四类错误分类 | ✅ httpx `AsyncClient` + 四类错误已落地 |
+| `packages/llm/context.py` | ContextBuilder：组装、截断、预算 | ❌ 未实现 |
 | `packages/llm/streaming.py` | NDJSON 解析 | ❌ 空桩（1 行 docstring） |
-| `tools/executor.py` | 预算、超时、重复检测 | ⚠️ 需加强 |
-| `packages/core/trace.py` | TraceWriter | ❌ 新建 |
-| `packages/core/logging.py` | `scrub` / `JsonFormatter` | ✅ 已有，**但零调用** |
+| `tools/executor.py` | 预算、超时、重复检测 | ⚠️ 四道闸门已接；缺工具级超时、重复检测、结果 schema 校验 |
+| `packages/core/trace.py` | TraceWriter | ❌ 未实现 |
+| `packages/core/logging.py` | `scrub` / `JsonFormatter` | ✅ 已有，**但 `configure_logging()` 零调用** |
 
-### 当前的真实状态
+### 当前的真实状态（2026-10-29 核对）
 
 | 项 | 现状 |
 |---|---|
-| 模型请求库 | `urllib.request`（不是 httpx） |
-| 错误分类 | 无，任何故障都是裸异常冒泡 |
-| 原始报文留存 | 无 |
-| 上下文预算 | `messages` 只增不减，`LLM_NUM_CTX=8192` 配置了但**没人读** |
-| 步骤预算 | 只有 `max_steps`，硬编码默认 5 |
-| 总 deadline | 无 |
-| token / 输出预算 | 无 |
-| 重复提议检测 | 无 |
-| 停止原因 | 超限抛 `RuntimeError`，不是结构化结果 |
-| Trace | 无（`logging.py` 写好了但全链路零 `get_logger()`） |
-| NDJSON | 空桩 |
+| 模型请求库 | ✅ `httpx.AsyncClient`（`create_model_client()` 复用连接池，退出时关闭） |
+| 错误分类 | ✅ 四类：`LLMConnectionError` / `LLMTimeoutError` / `LLMHTTPError` / `LLMParseError`；Loop 转成 `status=failed, reason=llm_*` |
+| 原始报文留存 | ⚠️ 只做了一半：失败路径带 `response.text`，**成功路径没留报文**（步骤 1 要求两条路都留） |
+| 上下文预算 | ❌ `messages` 只增不减；`LLM_NUM_CTX=8192` 和 `LLM_THINK` 配置了但**零引用** |
+| 步骤预算 | ⚠️ 有 `max_steps`，但它是 `chat_turn()` 的默认参数（=5），没进 `Settings` |
+| 总 deadline | ❌ 无；`LLM_TIMEOUT_S=120` 只是单次请求超时 |
+| token / 输出预算 | ❌ 无 |
+| 重复提议检测 | ❌ 无 |
+| 停止原因 | ✅ 结构化：`LoopStopped(reason, detail, steps)` → `{"status": "stopped"\|"failed", "reason", "detail", "steps", "run_id", "evidence"}` |
+| Trace | ❌ 无写入点（只有 `_dispatch_tools` 里一行临时 `print` 到 stderr） |
+| NDJSON | ❌ 空桩 |
+
+### 步骤进度（2026-10-29 核对）
+
+```text
+步骤 1  httpx + 四类错误          ✅ 完成（2026-10-22 ~ 10-28）
+        ├ 46c890a wip 连接池迁移
+        ├ 1209eff fix 关闭环境代理
+        └ 5fbcedf feat 四类失败分类与结构化失败结果
+步骤 2  ContextBuilder            ❌ 未开始
+步骤 3  预算与重复检测            🟡 max_steps 已有；deadline、重复检测未做
+步骤 4  接 Trace                  ❌ 未开始
+步骤 5  NDJSON                    ❌ 未开始
+步骤 6  切块测试                  ❌ 未开始
+```
+
+**04 出口对照**
+
+| 出口条件 | 状态 | 证据 |
+|---|---|---|
+| 四类模型请求失败分得开 | ✅ | `tests/test_loop_llm_failures.py`（参数化 4 例） |
+| `max_steps` 撞限返回结构化原因 | ✅ | `tests/test_loop_transitions.py::test_run_returns_structured_stop` |
+| `deadline` 撞限返回结构化原因 | ❌ | 待做 |
+| NDJSON 切块还原完整 `tool_calls` | ❌ | 待做 |
+
+**剩余任务 → 落点（按依赖顺序）**
+
+| # | 任务 | 主要在哪个文件 | 验收 |
+|---|---|---|---|
+| 1 | 加 `LOOP_DEADLINE_S` / `LLM_MAX_STEPS` / `TOOL_TIMEOUT_S`，同步 `.env.example` | `packages/core/config.py` | `selftest` 配置对齐通过（当前 37 键，加 3 项后变 40） |
+| 2 | TraceWriter + `Null/Jsonl/Memory` 三实现 | `packages/core/trace.py` | 新增 `tests/test_trace.py`（脱敏、seq、与 evidence 一致） |
+| 3 | deadline + 重复检测 + trace 接线 | `packages/app/agent.py` | 扩展 `tests/test_loop_transitions.py`；新增 `tests/test_duplicate_calls.py` |
+| 4 | `num_ctx` / `think` 进请求体；成功路径留原始报文 | `packages/llm/client.py` | `tests/test_llm_client.py` |
+| 5 | 接 `configure_logging()` | `packages/app/agent.py::run` | 日志是 JSON 行、走 stderr、无明文 |
+| 6 | ContextBuilder | `packages/llm/context.py` | 新增 `tests/test_context_builder.py`（无孤儿 tool 消息） |
+| 7 | NDJSON 三层解析 | `packages/llm/streaming.py` | 新增 `tests/test_streaming.py`（5 种切块） |
+| 8 | 补本文末尾「本人记录」 | 本文 | 五道自检题能指着代码回答 |
+
+> 先做 1、2：`Settings` 加字段不同步 `.env.example` 会让 `selftest` 直接红；Trace 是 05 段 `agent_steps/tool_calls/llm_calls` 的唯一数据来源。
 
 ---
 
@@ -122,45 +160,51 @@
 
 ## 分步实现
 
-### 步骤 1 换成 httpx 并分四类
+### 步骤 1 换成 httpx 并分四类 ✅ 已完成（2026-10-28）
+
+实际实现（`packages/llm/client.py::_request_message`；注意顺序，`ConnectTimeout` 同时属于 Timeout 和 Connect）：
 
 ```python
-import httpx
+try:
+    response = await client.post(url, json=body, timeout=timeout_s)
+except httpx.TimeoutException as exc:        # 必须先于 ConnectError
+    raise LLMTimeoutError(timeout_s=timeout_s, base_url=url) from exc
+except httpx.ConnectError as exc:
+    raise LLMConnectionError(base_url=url, detail=scrub(str(exc))) from exc
+except httpx.HTTPError as exc:               # ReadError / RemoteProtocolError 等传输层错误
+    raise LLMConnectionError(base_url=url, detail=type(exc).__name__) from exc
 
 try:
-    r = httpx.post(f"{base}/api/chat", json=body, timeout=settings.LLM_TIMEOUT_S)
-    r.raise_for_status()
-except httpx.ConnectError as e:
-    raise LLMConnectionError(...) from e
-except httpx.TimeoutException as e:
-    raise LLMTimeoutError(...) from e
-except httpx.HTTPStatusError as e:
-    raise LLMHTTPError(e.response.status_code, ...) from e
+    response.raise_for_status()
+except httpx.HTTPStatusError as exc:
+    raise LLMHTTPError(exc.response.status_code, exc.response.text) from exc
 
 try:
-    payload = r.json()
-except json.JSONDecodeError as e:
-    raise LLMParseError(...) from e
+    payload = response.json()
+except ValueError as exc:                    # JSONDecodeError 是 ValueError 子类
+    raise LLMParseError(response.text, detail=type(exc).__name__) from exc
 
-msg = payload.get("message")
-if msg is None:
-    raise LLMParseError("missing message field")
+message = payload.get("message") if isinstance(payload, dict) else None
+if not isinstance(message, dict):
+    raise LLMParseError(response.text, detail="missing message field")
 ```
 
-**保留原始报文**：在成功和失败两条路上都把请求体（脱敏后）和响应原文写到 Trace，否则 Q7 类问题永远定位不了。
+证据：`tests/test_loop_llm_failures.py` 参数化四例，`run()` 返回 `status="failed"`、`reason` 分别是 `llm_connection_error / llm_timeout / llm_http_404 / llm_parse_error`，不抛裸异常。
 
-验证四种失败都能分别复现：
+**还差一半**：失败路径带了 `response.text`，**成功路径的原始报文没留**。这是剩余任务第 4 项。
+
+验证四种失败都能分别复现（`run` 只接受 `--question`，切换后端靠环境变量覆盖 `Settings`）：
 
 ```bash
-# 连接失败
-python -m packages.app run --question '...' --base-url http://127.0.0.1:9  # 或改 Settings
-# 404
-# 直接改 CONTROLLER_MODEL 为一个不存在的名字
-# 解析失败
-# 临时把端点指到一个返回 HTML 的地址
+# 连接失败：指向没人监听的端口
+OLLAMA_BASE_URL=http://127.0.0.1:9 .venv/bin/python -m packages.app run --question '算 file_002 的摘要'
+# 404：模型名不存在
+CONTROLLER_MODEL=no-such-model .venv/bin/python -m packages.app run --question '算 file_002 的摘要'
+# 解析失败：端点指到一个返回 HTML 的地址
+OLLAMA_BASE_URL=http://127.0.0.1:8080 .venv/bin/python -m packages.app run --question '算 file_002 的摘要'
 ```
 
-### 步骤 2 写 ContextBuilder
+### 步骤 2 写 ContextBuilder ❌ 未开始
 
 最小可用形态：
 
@@ -180,7 +224,9 @@ class ContextBuilder:
 - **截断要成对**：assistant 的 `tool_calls` 和对应的 `role:tool` 结果必须一起丢。只丢一半会让模型看到"孤儿 tool 消息"，很多后端会直接报错
 - **摘要不能删除**：资源版本、单位、否定条件、待审批动作
 
-### 步骤 3 加预算与重复检测
+**现状**：`packages/llm/context.py` 不存在，`_request_model` 直接把 `state.messages` 原样发出去（只增不减）；`LLM_NUM_CTX=8192` 与 `LLM_THINK` 都是零引用。接进来的位置在 `_request_model` 调 `call_model` 之前；工具 schema 的 token 也要算进预算（6 个工具的 schema 可能上千 token，这是"一次只暴露 1–2 个工具"的实际理由）。
+
+### 步骤 3 加预算与重复检测 🟡 只做了 max_steps
 
 ```python
 class LoopBudget:
@@ -190,7 +236,15 @@ class LoopBudget:
     def check_deadline(self) -> None:
 ```
 
-重复提议检测：把 `(tool_name, canonical_json(arguments))` 做哈希放进 set。
+**现状**：`max_steps` 只有一条 `if state.step_index >= max_steps: stop_reason = "max_steps"`，写在 `agent.py::_request_model` 里；`max_steps` 还是个默认参数（=5），不是配置项。deadline 完全没有。
+
+**落点**：
+- `packages/core/config.py` 加 `LOOP_DEADLINE_S`、`LLM_MAX_STEPS`（**必须同步 `.env.example`**，否则 `selftest` 的 "配置对齐" 红）
+- `LoopState` 加 `deadline_s` / `started_monotonic` / `seen_calls`
+- 在 `_request_model` 开头统一 `check_step()` + `check_deadline()`，两者都进 `Phase.STOPPED`（转移表已允许，不用加新 Phase）
+- 结构化输出沿用现有 `LoopStopped`，`reason` 用 `"max_steps"` / `"deadline"` / `"budget_exceeded"`
+
+重复提议检测：把 `(tool_name, canonical_json(arguments))` 做哈希放进 set。**放在 `agent.py::_dispatch_tools`**，不要放 executor——需要跨 step 记忆，还要按只读/写分流。
 
 **关键区分**：
 
@@ -201,13 +255,16 @@ class LoopBudget:
 
 注意：03 段之后写工具还没开放，所以本段只需实现"只读的有限重试 + 其余拒绝"。
 
-**停止原因要结构化**，不要 `raise RuntimeError`：
+**停止原因要结构化**，不要 `raise RuntimeError`——这条已经做到：
 
 ```python
-return {"status": "stopped", "reason": "max_steps", "steps": 5, "elapsed_s": 12.3}
+{"status": "stopped", "reason": "max_steps", "detail": "", "steps": 5,
+ "run_id": "...", "evidence": [...]}
 ```
 
-### 步骤 4 接上 Trace
+`elapsed_s` 还没加，跟 deadline 一起补（剩余任务第 3 项）。
+
+### 步骤 4 接上 Trace ❌ 未开始
 
 在 Loop 的每个分支落一条：
 
@@ -218,7 +275,18 @@ run_start → step(模型请求, 耗时, tokens) → tool_call(名字, 参数has
 
 `configure_logging()` 现在从没被调用过——在这一步接上，并确认日志里**没有**文件全文、密钥、口令。
 
-### 步骤 5 实现 NDJSON
+**现状与落点**：
+
+- 新建 `packages/core/trace.py`：`TraceWriter` 协议 + `NullTraceWriter`（默认，不接线也能跑）/ `JsonlTraceWriter`（复用 `JsonFormatter` + `scrub`）/ `MemoryTraceWriter`（测试断言）
+- 注入点：`chat_turn(..., trace: TraceWriter = NULL_TRACE)`，**不要全局单例**（并发 run 会串味）
+- 写入点只放四处：`run()` 的 start/end、`_request_model` 的 llm_call、`_dispatch_tools` 的 tool_call、`LoopStopped` 的 stopped
+- `executor.py` **不要写 Trace**——否则一个工具两条记录，且破坏"单一执行出口"
+- 已有的 `evidence` 是 Trace 的雏形：`_dispatch_tools` 里 `_evidence(outcome)` 产出的 dict 字段（`run_id/call_id/provider_call_id/tool_name/step_index/ok/error/duration_ms/started_at`）就是 `tool_call` 事件的字段；建议 `evidence` 改成 Trace 事件的只读视图，避免两份漂移
+- 顺带删掉 `_dispatch_tools` 里那行临时 `print(..., file=sys.stderr)`
+
+**事件字段最小集**：`trace_version / seq / run_id / kind / ts / step_index / attempt / tool_name / call_id / outcome / duration_ms / error_type / arguments_hash / result_ref`。字段名要和 05 段的表列（`agent_runs/agent_steps/tool_calls/llm_calls`）对齐，05 段只需要换个 sink。
+
+### 步骤 5 实现 NDJSON ❌ 未开始
 
 ```python
 def iter_ndjson(resp) -> Iterator[dict]:
@@ -232,13 +300,15 @@ def iter_ndjson(resp) -> Iterator[dict]:
                 yield json.loads(line)
 ```
 
+**现状**：`packages/llm/streaming.py` 只有 1 行 docstring，当前 `call_model` 仍是 `"stream": False`，所以这版解析器还没有调用方——它先被切块测试驱动，接入流式请求放到 05/08 段。
+
 更好的做法是用 `codecs.getincrementaldecoder("utf-8")` 保持跨块状态，避免替换字符破坏数据。
 
 累积 `tool_calls` 时注意：流式返回的 `function.arguments` 是**分片字符串**，要拼接后再 `json.loads`，不能每片都解析。
 
-### 步骤 6 完成切块测试
+### 步骤 6 完成切块测试 ❌ 未开始
 
-构造确定性输入，验证解析器：
+构造确定性输入，验证解析器（新建 `tests/test_streaming.py`）：
 
 ```python
 # 把完整 NDJSON 按不同边界切块，结果必须一致

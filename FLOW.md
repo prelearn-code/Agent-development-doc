@@ -164,11 +164,11 @@
 |---|---|---|---|---|
 | ① | 入口只调用一次 | `packages/app/cli.py` | 01 | ✅ 已通 |
 | ② | 组消息 / Context 预算 | `packages/llm/context.py` | 04 | ❌ 未实现（当前 messages 只增不减） |
-| ③ | 请求模型 | `packages/llm/client.py` | 02 | ⚠️ 能通，但用 urllib 且无错误分类 |
+| ③ | 请求模型 | `packages/llm/client.py` | 02 | ✅ httpx + 四类错误分类（04 已完成） |
 | ④ | 读 tool_calls | `packages/app/agent.py` | 02 | ✅ 已通 |
-| ⑤ | 执行入口 | `tools/executor.py` | 03 | ⚠️ 有 schema 校验，无授权/预算 |
+| ⑤ | 执行入口 | `tools/executor.py` | 03 | ⚠️ 四道闸门已接（schema→登记→资源→策略）；缺预算/工具超时/重复检测 |
 | ⑥ | 回传真实结果 | `packages/app/agent.py` | 02 | ✅ 已通 |
-| ⑦ | Trace | `packages/core/logging.py` | 04 | ❌ 模块写好但零调用 |
+| ⑦ | Trace | `packages/core/trace.py`（尚未创建） | 04 | ❌ `logging.py` 已就绪但 `configure_logging()` 零调用 |
 | ⑧ | 审批闸门 | `packages/security/approvals.py` | 06 | ❌ 空桩 |
 | ⑨ | intent / 账本 | `packages/db/` | 05 | ❌ 空桩 |
 | ⑩ | Provider 执行 | `packages/crypto/providers/` | 02 | ✅ SHA-256 + SM2 已通 |
