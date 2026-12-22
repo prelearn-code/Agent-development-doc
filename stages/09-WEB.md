@@ -1,8 +1,10 @@
 # 09. 前端（15h）
 
+> **双轨定位**：Track A（**W4 前置，18h**，早于 `06-APPROVAL` 执行）打通 SSE/AG-UI 7 类事件流、Run/Step/ToolCall 实时展示、审批弹窗骨架与 `Last-Event-ID` 断线重连 ｜ Track B 补齐剩余区块（知识库、Upload、RunHistory）与交互打磨 ｜ **契约**：[CONTRACTS.md §7–§8](../CONTRACTS.md)
+
 > 完成这一段，你能做到：**在浏览器里做完一件事，并且页面显示的状态是服务端的真实状态，不是你猜的。**
 
-前端放在倒数第二段是刻意的：**形式在机制之后。** 你已经有了清晰的 API 和事件契约，前端只是它的一个消费者。
+注：Track A 将前端首版前置到 **W4**（紧跟 `05-PERSIST` 之后、`06-APPROVAL` 之前），目的是让 W5–W6 的 `interrupt()` 审批闭环直接在浏览器上完成交互演示。
 
 ---
 
@@ -10,7 +12,7 @@
 
 [FLOW.md](../FLOW.md) 最后一段：`DB 状态 / 事件 → 浏览器快照与 SSE`。
 
-前置：08 段（要消费 SSE 和引用）。解锁：10 段的综合验收（要在页面上跑完业务）。
+前置：Track A 下为 **05 段**（Postgres + `run_events` 表 + 最小 FastAPI 端点）；解锁：**W5–W6 的 `06-APPROVAL`**（审批卡片交互）以及 `08-KNOWLEDGE` 引用回显与 `10-DELIVERY` 演示。
 
 ---
 
@@ -19,7 +21,7 @@
 | 路径 | 职责 | 现状 |
 |---|---|---|
 | `web/src/` | React + TypeScript 应用 | ❌ 空目录 |
-| `services/agent_api/` | 已提供 API 与事件 | ✅ 05/06/08 段完成 |
+| `services/agent_api/` | 提供 REST 快照与 SSE 事件流 | Track A W4 仅需 `05-PERSIST` 底座；审批与知识事件分别在 W5–W6、W8 增量接入 |
 
 依赖：Node v22.23.2 + pnpm 12.3.4。`uv sync` 不管前端，要用 pnpm 单独装。
 
@@ -37,7 +39,7 @@
 
 **规则：服务器快照永远优先。** 事件只负责"追加"，不负责"修正"。
 
-具体做法：每次收到事件后，若事件表明状态可能变了（如 `approval_required`），**重新拉一次 snapshot**，不要靠前端自己推。
+具体做法：每次收到关键事件后（如 `ApprovalRequired`、`Done`、`Error`），**重新拉一次 snapshot**（`GET /runs/{run_id}/state`），不要靠前端自己推。
 
 ### 2. 九个通用区块
 
@@ -58,8 +60,10 @@ RunHistory    Run 历史
 ### 3. 审批面板只提交三个字段
 
 ```json
-{"approval_id": "...", "action_hash": "...", "decision": "approved"}
+{"approval_id": "...", "action_hash": "...", "decision": "approve"}
 ```
+
+`decision` 枚举对齐 [CONTRACTS.md §7](../CONTRACTS.md)：`approve | reject | edit_args`。
 
 **不提交**：风险等级、角色、参数、用户 ID。这些全部由服务端从数据库读。
 
@@ -141,13 +145,15 @@ unknown    → 显示"未检查到"
 
 验证：`GET /health/live` 和 `/health/ready` 都在页面上有反馈。
 
-### 步骤 2 接 SSE
+### 步骤 2 接 SSE（对齐 [CONTRACTS.md §8](../CONTRACTS.md) 统一 7 类事件信封）
+
+所有帧均包含 `id: {seq}` 与统一信封 `{run_id, thread_id, seq, type, ts, payload}`，7 类事件：`RunStarted | Step | ToolCall | ApprovalRequired | ArtifactReady | Done | Error`（`Done.payload.status` 显式区分 `completed | interrupted | cancelled`）。
 
 用 `fetch` + 手动读流，不用原生 `EventSource`：
 
 ```ts
 const resp = await fetch(`/runs/${runId}/events`, {
-  headers: { "X-API-Key": key },
+  headers: { "X-API-Key": key, "Last-Event-ID": String(lastSeq) },
   signal: ac.signal,
 });
 const reader = resp.body!.getReader();
@@ -158,7 +164,7 @@ const reader = resp.body!.getReader();
 
 ### 步骤 3 审批面板
 
-从 `approval_required` 事件或 snapshot 里拿 `pending` 审批，渲染出上面那 8 项，用户点了之后 POST。
+从 `ApprovalRequired` 事件或 snapshot 里拿 `pending` 审批，渲染出上面那 8 项，用户点选 `approve | reject | edit_args` 之后 POST。
 
 验证四件事：
 
@@ -167,13 +173,13 @@ const reader = resp.body!.getReader();
 - 过期后再点被拒
 - 刷新页面能重建 pending 面板
 
-### 步骤 4 刷新与重连
+### 步骤 4 刷新与重连（游标对齐 [CONTRACTS.md §8](../CONTRACTS.md)）
 
 ```text
 ① 页面加载 → 从 URL 取 run_id
-② GET /runs/{id} → 恢复快照
-③ 从 snapshot.last_event_id 开始拉事件
-④ 去重（按 event_id）
+② GET /runs/{run_id}/state → 恢复快照与 last_seq
+③ 带 Last-Event-ID: {last_seq}（或 ?after_seq={last_seq}）订阅 SSE，按 seq > last_seq 补发
+④ 去重（按 seq）；若收到 Error(code="CURSOR_EXPIRED")，重新拉取 GET /runs/{run_id}/state
 ```
 
 验证：执行中刷新，页面能恢复；不产生第二个 Run。

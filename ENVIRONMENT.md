@@ -340,8 +340,8 @@ EOF
 | 1 | `python -c 'import sys;print(sys.version)'` | `3.12.13 (main, ...) [Clang 22.1.3]` |
 | 2 | `uv lock --check` | `Resolved 164 packages` |
 | 3 | `python -m ruff check .` | `All checks passed!` |
-| 4 | `python scripts/selftest.py --stage V1 --strict` | `SUMMARY checks=10 fails=0 warns=0` |
-| 5 | `python -m pytest` | `174 passed, 6 skipped in ~4.2s` |
+| 4 | `python scripts/selftest.py --stage V3 --strict`（`--stage V1` 亦通过） | `SUMMARY checks=10 fails=0 warns=0`（39 配置键双向一致） |
+| 5 | `python -m pytest` | `175 passed, 6 skipped in ~4.3s`（2026-12-22 实测） |
 | 6 | `../.local/gmssl/bin/gmssl version` | `GmSSL 3.3.0-dev.1183` |
 | 7 | `/bin/openssl version` | `OpenSSL 3.0.2 15 Mar 2022` |
 | 8 | `curl -s http://127.0.0.1:11434/api/version` | `{"version":"0.32.15"}` |
@@ -432,13 +432,15 @@ sha256sum data/file_002/data.md
 
 **与 [README.md](README.md) 里 2026-10-10 基线表的差异（以本文为准）**：
 
-| 项 | README 旧记录 | 2026-10-29 实测 |
-|---|---|---|
-| GPU 驱动 | 591.86 | **610.88** |
-| `ruff check .` | `packages/core/models.py` 有 5 个 UP 告警 | **`All checks passed!`**（已修，不再有基线告警） |
-| 测试总数 | 未记 | **174 passed, 6 skipped** |
+| 项 | README 旧记录 | 2026-10-29 实测 | 2026-12-22 复核（commit `2377631`） |
+|---|---|---|---|
+| GPU 驱动 | 591.86 | **610.88** | 未重测（沿用） |
+| `ruff check .` | `packages/core/models.py` 有 5 个 UP 告警 | **`All checks passed!`** | 未改动基线（沿用） |
+| 配置键对齐 | 未记 | 37 键 | **39 键双向一致**（含 `LOOP_DEADLINE_S` / `LLM_MAX_STEPS`） |
+| `selftest.py --strict` | `--stage V1` | 10/10 通过 | **`--stage V3` 10/10 通过** |
+| 测试总数 | 未记 | 174 passed, 6 skipped | **175 passed, 6 skipped** |
 
-**没在本文验收范围内的**：V2 之后的数据库（Postgres）、向量库（Qdrant）、前端、Compose。它们由 [ROADMAP.md](ROADMAP.md) 对应阶段引入，各自的依赖在 `pyproject.toml` 的 `m2`/`m3`/`m4` extra 里，**这段环境不需要装**。
+**没在本文验收范围内的**：Track A W1/W3 将通过 Docker Compose 与 `pyproject.toml` 的 `m2` extra 引入 PostgreSQL + FastAPI + LangGraph `AsyncPostgresSaver`；W8 最小 RAG 切片复用 Postgres `pgvector`；Track B 再按需引入 Qdrant（`m3`）、前端/压测扩展。**当前 `01–04` 基础环境复现不需要提前装这些服务。**
 
 ---
 

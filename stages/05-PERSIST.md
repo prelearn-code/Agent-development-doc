@@ -1,5 +1,7 @@
 # 05. 持久化（40h）
 
+> **双轨定位**：Track A（W3，**20h**）PostgreSQL + LangGraph `AsyncPostgresSaver` 持久化 `thread_id` 与进程重启恢复单测 + 最小 FastAPI 端点（含 SSE `run_events` 表）｜ Track B（**+20h**）完整六类固定查询与索引/事务压测 ｜ **契约**：[CONTRACTS.md §7–§8](../CONTRACTS.md)
+
 > 完成这一段，你能做到：**一次 Run 从创建到结束的全过程都能在数据库里查到**——谁发起的、走了几步、调了哪些工具、花了多少 token、为什么停。刷新页面不丢，重启服务不丢。
 
 04 段之前，Loop 的所有状态都在内存里，进程一退就没了。这一段把状态落到 PostgreSQL，并加一层 HTTP 接口让外部能创建和查询 Run。
@@ -40,11 +42,12 @@ POST /chat → 先写 agent_runs(status=queued) → 执行 Loop
 
 ## 核心概念
 
-### 1. 五个 ID，各管一件事
+### 1. 六个 ID，各管一件事
 
 | ID | 作用域 | 解决什么 | 不能代替 |
 |---|---|---|---|
 | `run_id` | 一次 Agent 任务 | 定位这次执行 | 幂等 |
+| `thread_id` | LangGraph 执行线程 | `AsyncPostgresSaver` checkpoint 恢复键；参与组装 `idempotency_key`（见 [CONTRACTS.md §7](../CONTRACTS.md)） | `action_id` / 业务账本 |
 | `client_request_id` | 用户 + 项目 | **幂等键**：同一请求重传返回原 Run | Run 主键 |
 | `session_id` | 聊天容器 | 多轮会话归组 | 用户身份 |
 | `action_id` | 一次外部动作 | 06 段的账本单元 | tool_call |
@@ -209,6 +212,18 @@ CREATE TABLE audit_logs (
   policy_version TEXT NOT NULL,
   detail JSONB NOT NULL
 );
+
+-- 支撑 CONTRACTS.md §8 SSE/AG-UI 断线补发与游标重连（Track A W4 09-WEB 直接消费）
+CREATE TABLE run_events (
+  run_id     UUID NOT NULL REFERENCES agent_runs(id),
+  seq        BIGINT NOT NULL,
+  thread_id  TEXT NOT NULL,
+  type       TEXT NOT NULL CHECK (type IN (
+    'RunStarted','Step','ToolCall','ApprovalRequired','ArtifactReady','Done','Error')),
+  payload    JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (run_id, seq)
+);
 ```
 
 **`llm_calls.config` 必须存运行时配置**（模型名、温度、num_ctx、think）。否则两个实验的数字无法归因。
@@ -354,7 +369,15 @@ POST /files               上传（先校验再发布）
 
 记录请求的规范化 hash 才能判断"是否相同"。
 
-### 步骤 6 六类查询 + 参数化窗口
+### 步骤 5.5 接入 LangGraph `AsyncPostgresSaver` 与重启恢复（Track A W3 核心）
+
+按 [CONTRACTS.md §7](../CONTRACTS.md) 预留 Checkpoint 持久化底座（`06-APPROVAL` 在此之上接 `interrupt()` 与审批账本）：
+
+- 初始化 `AsyncPostgresSaver`（使用独立连接池，不复用业务短事务），执行 `.setup()` 建立 checkpoint 表。
+- 每次图执行显式传入 `config={"configurable": {"thread_id": thread_id}}`，保证 `thread_id` 与 `agent_runs` 一一关联。
+- 编写进程重启恢复单测：写入一步状态后关闭并重建 `AsyncPostgresSaver` / 图实例，读取同一 `thread_id` 的 `get_state()`，验证 `values` 与 `next` 完整一致且不丢失；同时确认 `run_events.seq` 严格递增，供 W4 前置的 [09-WEB.md](09-WEB.md) `Last-Event-ID` 补发使用。
+
+### 步骤 6 六类查询 + 参数化窗口（Track A 最小集，Track B 补齐完整索引/事务压测）
 
 每个查询都要有真实断言，包括：
 

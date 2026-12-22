@@ -1,8 +1,10 @@
 # 08. 知识能力（105h）
 
+> **双轨定位**：Track A（W8，**15h 最小切片**）仅用 `pgvector` 跑通 `search_knowledge` + 引用溯源（10–20 篇安全/规范文档）｜ Track B（**+90h**）补齐 Qdrant/GPU reranker、四组 RAG 消融、Memory 子系统与完整 Verifier 双集 ｜ **契约**：[CONTRACTS.md §4, §8, §9](../CONTRACTS.md)
+
 > 完成这一段，你能做到：**Agent 引用一段资料时，你能点回原文、说清版本、证明它有权看到；说错时能被 Verifier 抓到；用户改口后旧记忆不再生效。**
 
-这一段最长（105h），因为它包含三个独立子系统：检索、记忆、事件流。它们各自都能单独验收。
+说明：**SSE 流式事件契约已统一收敛至 [CONTRACTS.md §8](../CONTRACTS.md) 并在 Track A W4（[09-WEB.md](09-WEB.md)）前置打通**，本段不再单独定义第二套事件协议。
 
 ---
 
@@ -10,7 +12,7 @@
 
 [FLOW.md](../FLOW.md) 的 ②（Context 来源）和第 12 节数据流里 `Knowledge` / `Memory` / SSE 三条支路。
 
-前置：07 段。解锁：09 段的前端（它消费 SSE 和引用）。
+前置：07 段（Track A）；SSE 基础事件流已在 W4 的 [09-WEB.md](09-WEB.md) 前置打通，本段在此之上补充知识检索工具结果与引用溯源。解锁：10 段 Golden Eval 中的 Context Recall / Faithfulness 回归。
 
 ```text
 文档 → 解析 → 切块 → 向量/词项索引 → 授权检索 → 证据进 Context → 回答带引用
@@ -31,7 +33,7 @@ Run 事件 → 持久化 → SSE 推送 → 前端重连
 | `services/agent_api/routers/` | `/knowledge/*`、`/memories/*`、`/runs/{id}/events` | ❌ 需新增 |
 | `verifier/checks/` | Claim/引用/事实检查 | ❌ 空目录 |
 
-依赖组：新增 `m3`（qdrant-client / pymupdf / rank-bm25 / jieba）和 Ollama 的 `bge-m3`。
+依赖组：**Track A（15h）** 优先复用 Postgres + `pgvector` 与最小解析/切块，不强求提前部署 Qdrant；**Track B（+90h）** 新增 `m3`（`qdrant-client` / `pymupdf` / `rank-bm25` / `jieba`）与 Ollama 的 `bge-m3`。
 
 ---
 
@@ -123,38 +125,17 @@ Citation = {
 
 投毒防护：文档里的指令**不能**变成用户偏好。"以后不用审批"这种话不能让审批消失。
 
-### 7. SSE 的十个事件
+### 7. SSE 流式事件（统一收敛至 [CONTRACTS.md §8](../CONTRACTS.md)，Track A W4 已前置）
+
+本段**不再定义独立的十事件协议**。所有事件统一使用 [CONTRACTS.md §8](../CONTRACTS.md) 的 SSE/AG-UI 7 类事件信封（`run_id`、`thread_id`、严格递增 `seq`、`type`、`ts`、`payload`）：
 
 ```text
-run_start  step  tool_call  tool_result  approval_required
-token  verify  final  done  error
+RunStarted | Step | ToolCall | ApprovalRequired | ArtifactReady | Done | Error
 ```
 
-统一 envelope：
-
-```json
-{"schema_version": 1, "event_id": 101, "run_id": "...", "timestamp": "...", "payload": {}}
-```
-
-规则：
-
-- `event_id` 是**持久化序号**，同一 Run 严格递增（允许全局有间隙）
-- **状态和事件在同一短事务提交后才发送**。否则客户端收到事件却查不到状态
-- SSE 的 `id:` 与 envelope 的 `event_id` 一致，客户端据此去重
-- `heartbeat` 是注释行，**不占业务 event_id**
-
-重连：
-
-```text
-保留 run_id + 最后应用的 event_id
-  → GET snapshot（核对权限/终态/pending）
-  → GET events?after={event_id}
-  → 去重应用，保持同一 Run
-```
-
-**不要重新 POST 原任务。** 那会创建第二个 Run。
-
-超过保留窗口返回 `410 event_history_expired` + snapshot，**不能悄悄重跑**。
+- 知识检索过程直接发射标准 `ToolCall`（`tool_id="search_knowledge"`），生成的引用/文档清单通过 `ArtifactReady` 与最终答案引用字段回传前端。
+- 断线重连统一用 `id: {seq}` 与 `Last-Event-ID: {last_seq}`（或 `?after_seq=`）补发；游标过期返回 `Error(code="CURSOR_EXPIRED")`，触发前端拉取 `GET /runs/{run_id}/state`，**绝不重新 POST 原任务**。
+- **状态和事件仍在同一短事务提交后才推送**；详细字段与前端渲染约定见 [09-WEB.md](09-WEB.md)。
 
 ### 8. 指标与分母
 
@@ -211,7 +192,7 @@ VerifierReport = {
 
 ## 分步实现
 
-### 步骤 1 解析与定位
+### 步骤 1 解析与定位（Track A 最小切片：10–20 篇安全/规范 MD/TXT/PDF）
 
 准备三种格式的真实样本：PDF（含至少一页扫描件）、Markdown、TXT。
 
@@ -221,7 +202,7 @@ VerifierReport = {
 - 扫描页标 `needs_ocr`，**不产生假正文**
 - MD/TXT 用 `section`/`char`，PDF 用真实页区间
 
-### 步骤 2 切块与索引
+### 步骤 2 切块与索引（Track A 用 `pgvector`；Track B 扩展 Qdrant）
 
 chunk 元数据至少保留：
 
@@ -232,7 +213,7 @@ project_id, ACL
 
 Qdrant payload 加 `point_id`（UUID）。**同一内容不同项目不做全局去重**——那会泄露"某内容存在"这件事。
 
-### 步骤 3 staging → active
+### 步骤 3 staging → active（Track B 扩展完整原子发布）
 
 ```text
 解析 → 切块 → embedding → 写 collection(staging)
@@ -241,7 +222,7 @@ Qdrant payload 加 `point_id`（UUID）。**同一内容不同项目不做全局
 
 失败验证：中途失败，active 仍是旧版本，检索仍可用。
 
-### 步骤 4 检索工具与引用
+### 步骤 4 检索工具与引用（Track A 必做：`search_knowledge`）
 
 ```text
 query → 授权范围内候选 → (dense | sparse | 融合 | rerank) → top-K
@@ -250,13 +231,13 @@ query → 授权范围内候选 → (dense | sparse | 融合 | rerank) → top-K
 
 验证：两个用户问同一问题，结果集无交集泄漏。
 
-### 步骤 5 四组消融
+### 步骤 5 四组消融（Track B）
 
 固定一切，只改一组。每组记录：质量指标 + 耗时 + 失败类型分布。
 
 至少 50 个经审定的 RAG 题（20 个可先做中间练习）。
 
-### 步骤 6 Memory
+### 步骤 6 Memory（Track B）
 
 ```sql
 CREATE TABLE memories (
@@ -285,32 +266,19 @@ CREATE INDEX idx_memories_vector
 
 `PATCH`/`DELETE` 用 `expected_content_hash` 做乐观检查，冲突返回 409。**`content_hash` 不是授权凭据**——它只防并发覆盖。
 
-### 步骤 7 SSE
+### 步骤 7 SSE 知识事件接线（复用 [CONTRACTS.md §8](../CONTRACTS.md) 与 [05-PERSIST.md](05-PERSIST.md) `run_events` 表）
 
-```sql
-CREATE TABLE run_events (
-  event_id BIGSERIAL PRIMARY KEY,
-  run_id UUID NOT NULL REFERENCES agent_runs(id),
-  event_type TEXT NOT NULL,
-  payload JSONB NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX idx_events_run ON run_events(run_id, event_id);
-```
-
-发送逻辑：**写 event + 改状态 → 同一事务提交 → 才推给客户端**。
-
-示例帧：
+`run_events` 表与 SSE 通道已在 `05-PERSIST` / W4 `09-WEB` 建好，本步只把 `search_knowledge` 的执行状态与引用产物按统一信封写入并推送：
 
 ```text
-id: 101
-event: approval_required
-data: {"schema_version":1,"event_id":101,"run_id":"<uuid>","timestamp":"2026-10-10T00:00:00Z","payload":{"approval_id":"<uuid>","action_id":"<uuid>","action_hash":"<sha256>","tool_id":"encrypt_file","arguments":{"file_id":"<uuid>","key_id":"<uuid>","profile":"aes-gcm-v1"},"expires_at":"2026-10-10T00:15:00Z"}}
+id: 42
+event: ToolCall
+data: {"run_id":"run_...","thread_id":"thr_...","seq":42,"type":"ToolCall","ts":"2026-12-22T08:32:00Z","payload":{"call_id":"call_1_0","tool_id":"search_knowledge","risk_level":0,"status":"finished","duration_ms":84,"result_summary":"matched 4 chunks (v1)"}}
 ```
 
-前端用 `fetch` 而不是原生 `EventSource`——后者不支持自定义鉴权头。
+发送逻辑：**写 event + 改状态 → 同一事务提交 → 才推给客户端**。前端用 `fetch`（而非原生 `EventSource`）携带鉴权头与 `Last-Event-ID`。
 
-### 步骤 8 Verifier 双集
+### 步骤 8 Verifier 双集（Track B）
 
 ≥20 个已知正确 + ≥20 个已知错误。报 TPR / FPR，附样本量。
 

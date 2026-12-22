@@ -15,8 +15,9 @@
 
 | 你想知道 | 读这个 |
 |---|---|
+| **一页纸总索引**（Track A 本周看板、契约冻结点与 Eval 看板） | [INDEX.md](INDEX.md) |
 | **全流程长什么样**（先读这个） | [FLOW.md](FLOW.md) |
-| 现在该做哪一段 | [ROADMAP.md](ROADMAP.md) |
+| 现在该做哪一段（双轨工时唯一真相源） | [ROADMAP.md](ROADMAP.md) |
 | **换一台设备复现环境** | [ENVIRONMENT.md](ENVIRONMENT.md)，照着命令执行 |
 | 接口契约（ToolResult / ToolSpec / 执行顺序） | [CONTRACTS.md](CONTRACTS.md) |
 | 开始写代码 | [stages/01-ENV.md](stages/01-ENV.md) 起，按序 |
@@ -32,22 +33,24 @@
 
 ---
 
-## 十段路径
+## 十段路径（双轨对照，工时以 [ROADMAP.md](ROADMAP.md) 为唯一真相源）
 
-| # | 阶段 | 工时 | 做完能做什么 |
-|---|---|---:|---|
-| 01 | 环境准备 | 20h | 新终端能复现，模型能应答 |
-| 02 | 最小 Demo | 20h | 摘要工具跑通，手写 Loop 转起来 |
-| 03 | 授权层 | 10h | 模型参数不可信，执行前就拒绝 |
-| 04 | 协议与预算 | 35h | 四类失败分得开，预算撞得上，流能切块 |
-| 05 | 持久化 | 40h | Run / 审计 / 动作意图落盘 |
-| 06 | 审批与写操作 | 55h | action_hash 绑定、账本、崩溃恢复 |
-| 07 | MCP | 12h | 同一业务，直调与协议调用结果一致 |
-| 08 | 知识能力 | 105h | RAG / 引用 / Memory / 检索实验 |
-| 09 | 前端 | 15h | 浏览器看到真实服务端状态 |
-| 10 | 评测与交付 | 138h | 固定数据、实验、部署、恢复 |
+| # | 阶段 | 总工时 | Track A（10 周 / 185h） | Track B（V2 增量，全路径封顶 450h） | 做完能做什么 |
+|---|---|---:|---:|---:|---|
+| 01 | [环境准备](stages/01-ENV.md) | 20h | **10h** | 10h | 新终端能复现，Postgres + FastAPI 起步 |
+| 02 | [最小 Demo](stages/02-DEMO.md) | 20h | **12h** | 8h | 3 个只读工具跑通，手写 Loop 转起来 |
+| 03 | [授权层](stages/03-AUTH.md) | 10h | **8h** | 2h | 模型参数不可信，执行前就拒绝 |
+| 04 | [协议与预算](stages/04-PROTOCOL.md) | 35h | **22h** | 13h | 四类失败分得开，预算撞得上，流能切块 |
+| 05 | [持久化](stages/05-PERSIST.md) | 40h | **20h** | 20h | Postgres + `AsyncPostgresSaver` 持久化 `thread_id` |
+| 06 | [审批与写操作](stages/06-APPROVAL.md) | 55h | **28h** | 27h | `interrupt()` + `action_hash` 绑定 + `RECONCILE` 恢复 |
+| 07 | [MCP](stages/07-MCP.md) | 12h | **16h** | — | 无状态 HTTP MCP（`2026-07-28`）+ MRTR `input_required` |
+| 08 | [知识能力](stages/08-KNOWLEDGE.md) | 105h | **15h** | 90h | Track A 最小 `pgvector` + 引用；Track B 深度消融/Memory |
+| 09 | [前端](stages/09-WEB.md) | 15h | **18h** | — | **Track A 在 W4 前置（早于 06）**：SSE 流式 + 审批界面 |
+| 10 | [评测与交付](stages/10-DELIVERY.md) | 138h | **36h** | 102h | Track A Golden Eval + OTel/Langfuse + Demo；Track B 完整压测/红队 |
 
-**前四段（85h）做完，你就理解了这个 Agent 的全部机制。** 后面是在同一套机制上加持久化、审批、协议、检索和界面。
+合计：完整路径 **450h** = Track A **185h** + Track B **265h**（`07`/`09` 在 Track A 略增的 7h 由完整路径余量吸收）。**前四段（完整 85h / Track A 52h）做完，你就理解了这个 Agent 的全部机制。**
+
+> **Track A 顺序提醒**：W1–W3（`01→05`）→ **W4 前置 `09-WEB`** → W5–W6（`06-APPROVAL`）→ W7（`07-MCP`）→ W8（`08-KNOWLEDGE` 最小切片）→ W9–W10（`10-DELIVERY` Eval & Demo）。
 
 ---
 
@@ -96,12 +99,14 @@ python -c 'import sys; print(sys.executable)'   # 必须指向 .venv/bin/python
 ### 检查入口
 
 ```bash
-python3 scripts/selftest.py --stage <当前阶段> --strict   # 布局 / 配置 / 分层
+python3 scripts/selftest.py --stage <V0-V6> --strict     # 布局 / 配置 / 分层（映射见下方编号对照表）
 python -m pytest -q                                      # 行为测试
 python -m ruff check .                                   # 风格
 ```
 
-> **基线告警已清零**（2026-10-29 实测 `ruff check .` 输出 `All checks passed!`）。历史上 `packages/core/models.py` 曾有 5 个 UP 系列告警；旧记录里提到它时按"已修"理解，不要为了复现告警去改契约文件。
+> **编号统一约定**：文档与排期统一以 **`01`–`10`** 为主阶段编号；在 `Agent-development-code/scripts/layout.json` 迁移前，`selftest.py --stage` 仍接受旧版 `V0`–`V6` 参数，对照关系见下方「与旧版文档的关系」。
+
+> **基线快照（2026-12-22 核对，commit `2377631`）**：`selftest.py --stage V3 --strict` **10/10 全过**（39 配置键双向一致），`pytest` **175 passed, 6 skipped**，`ruff check .` **All checks passed!**（历史上 `packages/core/models.py` 曾有 5 个 UP 告警已修）。
 
 ---
 
@@ -124,6 +129,20 @@ python -m ruff check .                                   # 风格
 - 必答题从约 140 道降到每段 3–5 道
 - 前端从第 3 段移到第 9 段（形式放后面）
 - CLI 手册移到 `reference/`，不在首读路径
+
+### 阶段编号统一对照（过渡期）
+
+全库以 **`01`–`10`** 为唯一主阶段编号（工时以 [ROADMAP.md](ROADMAP.md) 为唯一真相源，合计 450h）。在代码库 `scripts/layout.json` 与 `pyproject.toml` 完成命名迁移前，按以下映射执行命令：
+
+| 文档主阶段（`01`–`10`） | `selftest.py --stage`（`layout.json`） | `pyproject.toml` 依赖组 | 核心目录锚点 |
+|---|---|---|---|
+| `01` 环境准备 | `V0` | 基础依赖 | `packages/app`、`packages/core`、`scripts`、`tests` |
+| `02`–`04` Demo / 授权 / 协议预算 | `V1` | 基础依赖 / `m1` | `packages/llm`、`packages/security`、`packages/crypto/providers`、`tools` |
+| `05` 持久化 / `09` 前端 | `V2` | `m2` | `packages/db`、`services/agent_api`、`web/src`、`infra` |
+| `07` MCP | `V3` | `m3` | `mcp_integration/client`、`mcp_integration/common`、`mcp_integration/server_crypto` |
+| `06` 审批与写操作 | `V4` | `workflow` | `graph/nodes`、`verifier` |
+| `08` 知识能力 | `V5` | `m4` / `ml` | `pipelines/*`、`memory` |
+| `10` 评测与交付 | `V6` | 全量可选依赖 | `eval/datasets`、`reports`、`mcp_integration/server_{fs,db}` |
 
 旧文档在 git 历史里：
 

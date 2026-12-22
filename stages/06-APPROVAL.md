@@ -1,5 +1,7 @@
 # 06. 审批与写操作（55h）
 
+> **双轨定位**：Track A（W5–W6，**28h** 核心工时，其余 14h 用于联调与崩溃恢复演练）聚焦 3 个高风险写工具（`sign_file` / `encrypt_file` / `rotate_key`），跑通 LangGraph `interrupt()` → 前端审批卡片 → `Command(resume=...)`、`action_hash` 绑定与 `RECONCILE_REQUIRED` 对账 ｜ Track B（**+27h**）补齐 `decrypt_file` / `create_csr` / `issue_test_certificate` 与 ≥50 工具用例 ｜ **契约**：[CONTRACTS.md §7](../CONTRACTS.md)
+
 > 完成这一段，你能做到：**让系统真的写东西，同时在任何一个位置崩掉都不重复动手、也不谎报成功。**
 
 这是全项目最难的一段。前五段的所有动作都可以重跑；从这一段开始，**外部副作用一旦发生就收不回来**。
@@ -10,7 +12,7 @@
 
 [FLOW.md](../FLOW.md) 的 **⑧⑨⑪⑫** ——写操作闸门、intent、账本、恢复。
 
-前置：05 段（账本要用它的表）。解锁：07 段的写工具 MCP 包装。
+前置：05 段（Postgres + `AsyncPostgresSaver` 与账本表）及 Track A W4 前置的 [09-WEB.md](09-WEB.md)（前端审批卡片与 SSE 事件流）。解锁：07 段无状态 HTTP MCP 与 MRTR `input_required` 映射。
 
 ```text
 tool_calls（写动作）
@@ -89,15 +91,17 @@ action_hash = H(
 - key 轮换了 → key_version 变 → 旧审批失效
 - **不能对整个 Run 发一次空白授权**
 
-### 4. 账本状态机
+### 4. 审批与恢复状态机（对齐 [CONTRACTS.md §7](../CONTRACTS.md)）
 
 ```text
-proposed → awaiting_approval → ready → executing → succeeded
-                                            ↓
-                              failed / cancelled / unknown
+PENDING_POLICY ─(L2–L4)─► AWAITING_APPROVAL（落库 action_hash + expires_at）
+   ─(审批通过且 hash 未漂移)─► EXECUTING（写执行前审计）
+       ├─ 成功 ──────────────► SUCCEEDED
+       ├─ 执行前拒绝/校验失败 ─► DENIED / FAILED_PRE_EXEC
+       └─ 执行中超时或崩溃 ───► RECONCILE_REQUIRED（绝不自动重试；只读 reconcile(idempotency_key) 收敛至 SUCCEEDED / FAILED_CONFIRMED）
 ```
 
-`unknown` 是最重要的状态。它表示"我不知道外部动作到底做了没有"。**不能当成功，也不能当失败重试。**
+`RECONCILE_REQUIRED`（即旧表中的 `unknown` 语义）是最重要的状态。它表示"我不知道外部动作到底做了没有"。**不能当成功，也不能当失败重试，只能由只读 `reconcile(idempotency_key)` 收敛。**
 
 ### 5. 账本和 checkpoint 分工不同
 
@@ -119,23 +123,30 @@ proposed → awaiting_approval → ready → executing → succeeded
 | 外部已完成、完成记录未提交 | 核对已完成结果并补账，**不可盲目重跑** |
 | 已记录完成 | 返回已有 `result_ref` |
 
-### 7. 审批的三条硬规则
+### 7. 审批与 Checkpoint 恢复的三条红线（写进单测守卫，见 [CONTRACTS.md §7](../CONTRACTS.md)）
 
 ```text
-① 只授权特定动作，不授权后续模型新提议
-② 重复请求返回原决定；并发批准与拒绝只有一个成功
-③ 校验权限、有效期、pending 状态、未消费、action 未变
+① 幂等键禁止使用 Interrupt.id
+   LangGraph interrupt() 恢复时会重跑节点并重新生成 Interrupt.id。
+   统一用 idempotency_key = sha256(thread_id + node_name + action_hash)，
+   其中 action_hash = sha256(canonical_json({tool_id, args, spec_version}))。
+② 审批节点纯净性
+   interrupt() 之前禁止产生任何非幂等副作用；
+   禁止用宽泛 except Exception 吞掉中断信号。
+③ 禁止无 Command(resume=...) 的重放
+   重试中断中的 thread_id 前必须检查 state.next 与 __interrupt__，
+   严禁直接重新 invoke(input)。
 ```
 
-**按钮禁用只是体验，服务端 CAS/单次消费才提供正确性。**
+审批语义同时满足：**①** 只授权特定 `action_hash`，不授权后续新提议；**②** 并发批准与拒绝只有一个成功（CAS / 单次消费）；**③** 校验权限、有效期、pending 状态、未消费、action 未漂移。**按钮禁用只是体验，服务端 CAS/单次消费才提供正确性。**
 
-审批请求体只有三个字段：
+审批请求体只提交三个字段（`decision` 枚举对齐 [CONTRACTS.md §7](../CONTRACTS.md)）：
 
 ```json
-{"approval_id": "...", "action_hash": "...", "decision": "approved"}
+{"approval_id": "...", "action_hash": "...", "decision": "approve"}
 ```
 
-前端**只提交**这三个。风险等级、角色、参数都从服务端读。审批者身份来自鉴权。
+`decision` 取值：`approve | reject | edit_args`（选 `edit_args` 时需重新计算 `action_hash` 并再次校验授权）。前端**只提交**这三个，风险等级、角色、参数均从服务端读取，审批者身份来自鉴权。
 
 面板必须显示：canonical tool、规范参数、影响资源与版本、风险/策略版本、hash、期限、发起者、执行状态。
 
@@ -259,6 +270,10 @@ CREATE TABLE artifacts (
 
 注意 `idx_one_pending_approval` 是**部分唯一索引**——它把"同时只有一个待审批"这件事交给数据库保证，而不是靠应用代码自觉。
 
+与 [CONTRACTS.md §7](../CONTRACTS.md) 对齐的 **9 个最小落库字段**（建表/迁移时必须覆盖，可分布在 `actions` + `approvals` 或单张审批视图中）：
+
+`approval_id`、`thread_id`、`tool_id`、`action_hash`、`idempotency_key`、`approver_id`、`decision`（`approve | reject | edit_args`）、`reconcile_status`（`none | RECONCILE_REQUIRED | SUCCEEDED | FAILED_CONFIRMED`）、`expires_at`。
+
 ### 步骤 3 算 action_hash
 
 规范化参数是关键：同一个语义的两种写法必须得到同一个 hash（字段顺序、数字格式、空格）。
@@ -300,7 +315,7 @@ State 里只放**引用**，不放内容：
 | 动作/审批 | pending action ID/hash、approval ID/状态 | 参数固定，与账本核对 |
 | 草稿/验证 | draft_ref、Claim/Citation 引用 | 未通过不得展示为已验证 |
 
-`thread_id = run_id`：一次请求一个工作流。聊天历史从 `messages` 表加载，不塞进 checkpoint。
+`thread_id = run_id`：一次请求一个工作流，由 `AsyncPostgresSaver` 持久化；聊天历史从 `messages` 表加载，不塞进 checkpoint。审批恢复必须走 `Command(resume=...)` 并先核对 `state.next` 与 `__interrupt__`，严禁直接重新 `invoke(input)`。
 
 ### 步骤 6 三处崩溃演练
 
@@ -308,7 +323,7 @@ State 里只放**引用**，不放内容：
 
 ```text
 ① 批准后、执行前 kill   → 重启后应领取原 action，不生成新参数
-② 执行中 kill           → 重启后按 job_id/幂等键核对，等待或标 unknown
+② 执行中 kill           → 重启后落 RECONCILE_REQUIRED，按 job_id/idempotency_key 只读核对收敛至 SUCCEEDED / FAILED_CONFIRMED（绝不自动重试）
 ③ 外部完成、写回前 kill → 重启后核对已完成结果并补账，不重跑
 ```
 

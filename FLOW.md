@@ -1,6 +1,6 @@
 # 全流程：一次请求从哪里来，到哪里去
 
-这份文档是整个项目的地图。读完它你应该能说出：**用户敲下一句话之后，系统里依次发生了哪 8 件事，每件事由谁负责、写在哪个文件、在哪一步可能失败。**
+这份文档是整个项目的地图。读完它你应该能说出：**用户敲下一句话之后，系统里依次经过哪些环节（主链路 ①–⑦、写操作与恢复 ⑧–⑫），每件事由谁负责、写在哪个文件、在哪一步可能失败。**
 
 阶段文档只讲"这一段怎么做"，不讲"这一段在整体里的位置"——那个位置在这里。
 
@@ -158,17 +158,19 @@
 
 ---
 
-## 五、八个环节对照表
+## 五、十二个环节对照表
+
+> 状态快照核对日期：2026-12-21（①–⑦ 为主链路，⑧–⑫ 为写操作与恢复链路；实时实现状态以代码与 `pytest` 为准）。
 
 | # | 环节 | 负责模块 | 解锁阶段 | 当前状态 |
 |---|---|---|---|---|
 | ① | 入口只调用一次 | `packages/app/cli.py` | 01 | ✅ 已通 |
-| ② | 组消息 / Context 预算 | `packages/llm/context.py` | 04 | ❌ 未实现（当前 messages 只增不减） |
-| ③ | 请求模型 | `packages/llm/client.py` | 02 | ✅ httpx + 四类错误分类（04 已完成） |
+| ② | 组消息 / Context 预算 | `packages/llm/context.py` | 04 | ⚠️ `ContextMessage` 与 `build_messages()` 已接入 `client.py`；`ContextBuilder` 预算截断待补（04 剩余） |
+| ③ | 请求模型 | `packages/llm/client.py` | 02 | ✅ httpx + 四类错误分类 + `LLM_NUM_CTX` 透传（04 已完成） |
 | ④ | 读 tool_calls | `packages/app/agent.py` | 02 | ✅ 已通 |
 | ⑤ | 执行入口 | `tools/executor.py` | 03 | ⚠️ 四道闸门已接（schema→登记→资源→策略）；缺预算/工具超时/重复检测 |
 | ⑥ | 回传真实结果 | `packages/app/agent.py` | 02 | ✅ 已通 |
-| ⑦ | Trace | `packages/core/trace.py`（尚未创建） | 04 | ❌ `logging.py` 已就绪但 `configure_logging()` 零调用 |
+| ⑦ | Trace | `packages/core/trace.py` | 04 | ⚠️ 文件已建（约定注释空桩），`TraceWriter` 实现与 `configure_logging()` 接入待补 |
 | ⑧ | 审批闸门 | `packages/security/approvals.py` | 06 | ❌ 空桩 |
 | ⑨ | intent / 账本 | `packages/db/` | 05 | ❌ 空桩 |
 | ⑩ | Provider 执行 | `packages/crypto/providers/` | 02 | ✅ SHA-256 + SM2 已通 |

@@ -1,5 +1,7 @@
 # 04. 协议与预算（35h）
 
+> **双轨定位**：Track A（W2 衔接，**22h**）补齐剩余预算/Trace/上下文截断并锁定增量契约 ｜ Track B（**+13h**）深度优化与全量边界回归 ｜ **契约**：[CONTRACTS.md §1–§6](../CONTRACTS.md) ｜ **代码核对**：2026-12-22（commit `2377631`）
+
 > 完成这一段，你能做到：**模型请求失败时能说出是哪一类失败；Loop 撞限时给出结构化原因而不是崩掉；工具输出不会撑爆上下文；一行行流式数据能还原成完整调用。**
 
 02 段的 Loop 是"happy path"。这一段让它能应付真实世界：网络会断、模型会重复提议、上下文会满、响应会分块到达。
@@ -25,24 +27,25 @@
 
 ## 要写的代码
 
-| 文件 | 职责 | 现状（2026-10-29） |
+| 文件 | 职责 | 现状（2026-12-22，commit `2377631`） |
 |---|---|---|
-| `packages/llm/client.py` | httpx 非流式 + 四类错误分类 | ✅ httpx `AsyncClient` + 四类错误已落地 |
-| `packages/llm/context.py` | ContextBuilder：组装、截断、预算 | ❌ 未实现 |
+| `packages/llm/client.py` | httpx 非流式 + 四类错误 + `num_ctx`/`think`/token `usage` | ✅ httpx 连接池、四类错误、`LLM_NUM_CTX`/`LLM_THINK` 透传与 `usage` 回填已落地；仅剩成功路径原始报文留存 |
+| `packages/llm/context.py` | `ContextMessage` + `build_messages()` + `ContextBuilder` 截断 | ⚠️ `ContextMessage`、`build_messages()` 与 token `usage` 统计已落地；`ContextBuilder` 预算截断待补 |
 | `packages/llm/streaming.py` | NDJSON 解析 | ❌ 空桩（1 行 docstring） |
 | `tools/executor.py` | 预算、超时、重复检测 | ⚠️ 四道闸门已接；`ToolSpec.timeout_s` 定义了但**没人用**；缺重复检测、结果 schema 校验 |
-| `packages/core/trace.py` | TraceWriter | ❌ 未实现 |
+| `packages/core/trace.py` | TraceWriter | ⚠️ 文件已建（约定注释空桩），待实现 `Null/Jsonl/Memory` 三实现 |
 | `packages/core/logging.py` | `scrub` / `JsonFormatter` | ✅ 已有，**但 `configure_logging()` 零调用** |
 
-### 代码索引（按代码库现状，2026-10-29 核对）
+### 代码索引（按代码库现状，2026-12-22 核对）
 
 | 能力 | 位置 |
 |---|---|
 | 异步请求 + 连接池 | `packages/llm/client.py::create_model_client`（`trust_env=False`：回环不走代理，也避开 `NO_PROXY` 里 `[::1]` 的解析问题） |
-| 四类错误分类 | `packages/llm/client.py::_request_message` |
-| 请求体组装 | `packages/llm/client.py::call_model`（`stream: False`；`options` 目前只有 `{"temperature": 0}`） |
-| Loop 状态机 | `packages/app/agent.py::Phase` + `_ALLOWED` 转移表 |
-| 预算检查点 | `packages/app/agent.py::_request_model`（只有 `step_index >= max_steps`） |
+| 四类错误分类 + `usage` 回填 | `packages/llm/client.py::_request_message` |
+| 请求体组装 | `packages/llm/client.py::call_model`（`stream: False`；已显式传顶层 `think: settings.LLM_THINK` 与 `options["num_ctx"]: settings.LLM_NUM_CTX`） |
+| 跨轮上下文组装 | `packages/llm/context.py::ContextMessage` / `flatten_history` / `build_messages`（`ContextBuilder` 骨架待实现） |
+| Loop 状态机 | `packages/app/agent.py::Phase` + `_ALLOWED` 转移表（已接入 `ContextMessage`） |
+| 预算检查点 | `packages/app/agent.py::_request_model`（目前检查 `step_index >= max_steps`；`LOOP_DEADLINE_S` / `LLM_MAX_STEPS` 已入 `Settings` 待接入 Loop） |
 | 工具分发 + evidence | `packages/app/agent.py::_dispatch_tools` / `_evidence` |
 | 执行四道闸门 | `tools/executor.py::execute_tool`：schema → 登记（`ToolSpec`）→ 资源 → 策略 |
 | schema / 规格表 | `tools/registry.py::validate_tool_arguments` / `build_toolspecs` / `resource_args` |
@@ -51,32 +54,33 @@
 | 脱敏 | `packages/core/logging.py::scrub` |
 | 结构化停止 | `packages/app/agent.py::LoopStopped` + `run()` 的返回值 |
 
-### 当前的真实状态（2026-10-29 核对）
+### 当前的真实状态（2026-12-22 核对）
 
 | 项 | 现状 |
 |---|---|
 | 模型请求库 | ✅ `httpx.AsyncClient`（`create_model_client()` 复用连接池，退出时关闭） |
 | 错误分类 | ✅ 四类：`LLMConnectionError` / `LLMTimeoutError` / `LLMHTTPError` / `LLMParseError`；Loop 转成 `status=failed, reason=llm_*` |
 | 原始报文留存 | ⚠️ 只做了一半：失败路径带 `response.text`，**成功路径没留报文**（步骤 1 要求两条路都留） |
-| 上下文预算 | ❌ `messages` 只增不减；`LLM_NUM_CTX=8192` 和 `LLM_THINK` 配置了但**零引用** |
-| 步骤预算 | ⚠️ 有 `max_steps`，但它是 `chat_turn()` 的默认参数（=5），没进 `Settings` |
-| 总 deadline | ❌ 无；`LLM_TIMEOUT_S=120` 只是单次请求超时 |
-| token / 输出预算 | ❌ 无 |
+| 请求参数与 token 统计 | ✅ `LLM_NUM_CTX=8192`（`options["num_ctx"]`）、`LLM_THINK=False`（顶层 `think`）已透传；`usage` 回填 `prompt_tokens` / `completion_tokens` 已接入 |
+| 上下文预算 / 截断 | ⚠️ `ContextMessage` + `build_messages()` 跨轮组装已通；`ContextBuilder` 预算截断待补 |
+| 步骤预算 | ⚠️ `LLM_MAX_STEPS=5` 已入 `Settings` 并同步 `.env.example`，但 `agent.py` 仍使用局部 `max_steps` 参数，待接线 |
+| 总 deadline | ⚠️ `LOOP_DEADLINE_S=400` 已入 `Settings` 并同步 `.env.example`，但 `agent.py` 尚未做 deadline 判定（`LLM_TIMEOUT_S=120` 只是单次请求超时） |
 | 重复提议检测 | ❌ 无 |
 | 停止原因 | ✅ 结构化：`LoopStopped(reason, detail, steps)` → `{"status": "stopped"\|"failed", "reason", "detail", "steps", "run_id", "evidence"}` |
-| Trace | ❌ 无写入点（只有 `_dispatch_tools` 里一行临时 `print` 到 stderr） |
+| Trace | ⚠️ `packages/core/trace.py` 已建空桩（含脱敏约定注释），待补写入实现与接线 |
 | NDJSON | ❌ 空桩 |
 
-### 步骤进度（2026-10-29 核对）
+### 步骤进度（2026-12-22 核对）
 
 ```text
-步骤 1  httpx + 四类错误          ✅ 完成（2026-10-22 ~ 10-28）
+步骤 1  httpx + 四类错误 + 参数/usage  ✅ 主体完成（2026-10-28 ~ 2377631，仅余成功路径留原始报文）
         ├ 46c890a wip 连接池迁移
         ├ 1209eff fix 关闭环境代理
-        └ 5fbcedf feat 四类失败分类与结构化失败结果
-步骤 2  ContextBuilder            ❌ 未开始
-步骤 3  预算与重复检测            🟡 max_steps 已有；deadline、重复检测未做
-步骤 4  接 Trace                  ❌ 未开始
+        ├ 5fbcedf feat 四类失败分类与结构化失败结果
+        └ 2377631 feat 跨轮上下文组装、token 用量统计与 num_ctx/think 请求参数
+步骤 2  ContextBuilder            🟡 ContextMessage + build_messages() 已通；预算截断待补
+步骤 3  预算与重复检测            🟡 配置键已对齐（39 键）；agent.py deadline 与重复检测未做
+步骤 4  接 Trace                  🟡 packages/core/trace.py 骨架已建，实现与接线待做
 步骤 5  NDJSON                    ❌ 未开始
 步骤 6  切块测试                  ❌ 未开始
 ```
@@ -87,26 +91,26 @@
 |---|---|---|
 | 四类模型请求失败分得开 | ✅ | `tests/test_loop_llm_failures.py`（参数化 4 例） |
 | `max_steps` 撞限返回结构化原因 | ✅ | `tests/test_loop_transitions.py::test_run_returns_structured_stop` |
-| `deadline` 撞限返回结构化原因 | ❌ | 待做 |
+| `deadline` 撞限返回结构化原因 | ❌ | 配置键 `LOOP_DEADLINE_S` 已就绪，待接 `agent.py` |
 | NDJSON 切块还原完整 `tool_calls` | ❌ | 待做 |
 
 **剩余任务 → 落点（按依赖顺序）**
 
-| # | 任务 | 主要在哪个文件 | 验收 |
+| # | 任务 | 主要在哪个文件 | 状态 / 验收 |
 |---|---|---|---|
-| 1 | 加 `LOOP_DEADLINE_S` / `LLM_MAX_STEPS`，同步 `.env.example`（`TOOL_TIMEOUT_S` **不用加**，直接用现成的 `ToolSpec.timeout_s`） | `packages/core/config.py` | `selftest` 配置对齐通过（当前 37 键，加 2 项变 39） |
-| 2 | TraceWriter + `Null/Jsonl/Memory` 三实现 | `packages/core/trace.py` | 新增 `tests/test_trace.py`（脱敏、seq、与 evidence 一致） |
-| 3 | deadline + 重复检测 + trace 接线 | `packages/app/agent.py` | 扩展 `tests/test_loop_transitions.py`；新增 `tests/test_duplicate_calls.py` |
-| 4 | 工具级超时（用 `spec.timeout_s`，别再定义新配置）+ 结果 schema 校验 | `tools/executor.py` | 扩展 `tests/test_executor_edges.py` |
-| 5 | `num_ctx` / `think` 进请求体；成功路径留原始报文 | `packages/llm/client.py` | 扩展 `tests/test_llm_client.py`（断言 `options` 与成功路径报文） |
-| 6 | 接 `configure_logging()` | `packages/app/agent.py::run` | 日志是 JSON 行、走 stderr、无明文 |
-| 7 | ContextBuilder | `packages/llm/context.py` | 新增 `tests/test_context_builder.py`（无孤儿 tool 消息） |
-| 8 | NDJSON 三层解析 | `packages/llm/streaming.py` | 新增 `tests/test_streaming.py`（5 种切块） |
-| 9 | 补本文末尾「本人记录」 | 本文 | 五道自检题能指着代码回答 |
+| 1 | 加 `LOOP_DEADLINE_S` / `LLM_MAX_STEPS`，同步 `.env.example`（`TOOL_TIMEOUT_S` **不用加**，直接用现成的 `ToolSpec.timeout_s`） | `packages/core/config.py` | ✅ 已完成（当前 **39 键双向一致**，`selftest --stage V3 --strict` 通过） |
+| 2 | TraceWriter + `Null/Jsonl/Memory` 三实现 | `packages/core/trace.py` | 待做：新增 `tests/test_trace.py`（脱敏、seq、与 evidence 一致） |
+| 3 | `LOOP_DEADLINE_S`/`LLM_MAX_STEPS` 接线 + 重复检测 + trace 接线 | `packages/app/agent.py` | 待做：扩展 `tests/test_loop_transitions.py`；新增 `tests/test_duplicate_calls.py` |
+| 4 | 工具级超时（用 `spec.timeout_s`，别再定义新配置）+ 结果 schema 校验 | `tools/executor.py` | 待做：扩展 `tests/test_executor_edges.py` |
+| 5 | `num_ctx` / `think` 进请求体；成功路径留原始报文 | `packages/llm/client.py` | 🟡 `num_ctx`/`think` 与 `usage` 已完成；补成功路径原始报文与对应断言 |
+| 6 | 接 `configure_logging()` | `packages/app/agent.py::run` | 待做：日志是 JSON 行、走 stderr、无明文 |
+| 7 | `ContextBuilder` 预算截断 | `packages/llm/context.py` | 🟡 `ContextMessage` + `build_messages()` 已完成；补截断逻辑与 `tests/test_context_builder.py`（无孤儿 tool 消息） |
+| 8 | NDJSON 三层解析 | `packages/llm/streaming.py` | 待做：新增 `tests/test_streaming.py`（5 种切块） |
+| 9 | 补本文末尾「本人记录」 | 本文 | 待做：五道自检题能指着代码回答 |
 
-> 先做 1、2：`Settings` 加字段不同步 `.env.example` 会让 `selftest` 直接红；Trace 是 05 段 `agent_steps/tool_calls/llm_calls` 的唯一数据来源。
+> 先做 2、3：Trace 是 05 段 `agent_steps/tool_calls/llm_calls` 的唯一数据来源；`LOOP_DEADLINE_S` 与 `LLM_MAX_STEPS` 键已就绪，接进 `agent.py` 即可闭环。
 >
-> 当前基线（改动前对照用）：`pytest` **174 passed, 6 skipped**；`selftest --stage V1 --strict` **10 项全过**；`ruff check .` **All checks passed**。
+> 当前基线（2026-12-22 核对）：`pytest` **175 passed, 6 skipped**；`selftest --stage V3 --strict` **10 项全过**；`ruff check .` **All checks passed**。
 
 ---
 
@@ -169,7 +173,7 @@
 - **UTF-8 跨块**：一个中文字符的 3 个字节可能被切开
 - **一行多个对象**：不该出现，但缓冲区必须能处理
 
-**应用层的 SSE 和模型原生的 NDJSON 是两套协议**，解析器要分开写（SSE 在 08 段）。
+**应用层的 SSE 和模型原生的 NDJSON 是两套协议**，解析器要分开写（应用层 SSE/AG-UI 统一 7 类事件契约见 [CONTRACTS.md §8](../CONTRACTS.md)，Track A 在 W4 的 [09-WEB.md](09-WEB.md) 前置打通）。
 
 ### 5. Trace 是后面所有验收的证据来源
 
@@ -227,7 +231,7 @@ CONTROLLER_MODEL=no-such-model .venv/bin/python -m packages.app run --question '
 OLLAMA_BASE_URL=http://127.0.0.1:8080 .venv/bin/python -m packages.app run --question '算 file_002 的摘要'
 ```
 
-### 步骤 2 写 ContextBuilder ❌ 未开始
+### 步骤 2 写 ContextBuilder 🟡 组装已通，截断待补
 
 最小可用形态：
 
@@ -247,9 +251,9 @@ class ContextBuilder:
 - **截断要成对**：assistant 的 `tool_calls` 和对应的 `role:tool` 结果必须一起丢。只丢一半会让模型看到"孤儿 tool 消息"，很多后端会直接报错
 - **摘要不能删除**：资源版本、单位、否定条件、待审批动作
 
-**现状**：`packages/llm/context.py` 不存在，`_request_model` 直接把 `state.messages` 原样发出去（只增不减）；`LLM_NUM_CTX=8192` 与 `LLM_THINK` 都是零引用。接进来的位置在 `_request_model` 调 `call_model` 之前；工具 schema 的 token 也要算进预算（6 个工具的 schema 可能上千 token，这是"一次只暴露 1–2 个工具"的实际理由）。
+**现状（2026-12-22）**：`packages/llm/context.py` 已实现 `ContextMessage` 与 `build_messages()`，且 `client.py` 已显式透传 `LLM_NUM_CTX=8192`（`options["num_ctx"]`）与 `LLM_THINK`（顶层 `think`）并回填 token `usage`；`ContextBuilder.build()` 当前仅原样返回，**待补预算截断**（工具 schema 的 token 也要算进预算）。
 
-### 步骤 3 加预算与重复检测 🟡 只做了 max_steps
+### 步骤 3 加预算与重复检测 🟡 配置键已就绪，deadline 与重复检测待接
 
 ```python
 class LoopBudget:
@@ -259,10 +263,10 @@ class LoopBudget:
     def check_deadline(self) -> None:
 ```
 
-**现状**：`max_steps` 只有一条 `if state.step_index >= max_steps: stop_reason = "max_steps"`，写在 `agent.py::_request_model` 里；`max_steps` 还是个默认参数（=5），不是配置项。deadline 完全没有。
+**现状（2026-12-22）**：`LOOP_DEADLINE_S=400` 与 `LLM_MAX_STEPS=5` 已加入 `packages/core/config.py` 并同步 `.env.example`（39 键双向一致），但 `agent.py::_request_model` 仍使用局部默认参数 `max_steps=5`，尚未读取这两个配置项做 deadline 检查。
 
 **落点**：
-- `packages/core/config.py` 加 `LOOP_DEADLINE_S`、`LLM_MAX_STEPS`（**必须同步 `.env.example`**，否则 `selftest` 的 "配置对齐" 红）
+- ✅ `packages/core/config.py` 已加 `LOOP_DEADLINE_S`、`LLM_MAX_STEPS` 并同步 `.env.example`；下一步只需在 `agent.py` 读取使用
 - `LoopState` 加 `deadline_s` / `started_monotonic` / `seen_calls`
 - 在 `_request_model` 开头统一 `check_step()` + `check_deadline()`，两者都进 `Phase.STOPPED`（转移表已允许，不用加新 Phase）
 - 结构化输出沿用现有 `LoopStopped`，`reason` 用 `"max_steps"` / `"deadline"` / `"budget_exceeded"`
@@ -287,7 +291,7 @@ class LoopBudget:
 
 `elapsed_s` 还没加，跟 deadline 一起补（剩余任务第 3 项）。
 
-### 步骤 4 接上 Trace ❌ 未开始
+### 步骤 4 接上 Trace 🟡 空桩已建，实现与接线待补
 
 在 Loop 的每个分支落一条：
 

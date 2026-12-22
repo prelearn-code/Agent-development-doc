@@ -1,4 +1,6 @@
-# 10. 评测与交付（133h）
+# 10. 评测与交付（138h）
+
+> **双轨定位**：Track A（W9–W10，**36h**）接入 OTel `gen_ai.*` + Langfuse 脱敏 Trace，用 25–30 条 Golden 集跑出 `pass^k`/Policy Fail-Closed/Secret Leakage/Context Recall/Faithfulness/TTFT 基线，修复 Top 3 缺陷、录制 2min Demo 视频并回填 [INDEX.md](../INDEX.md) 看板 ｜ Track B（**+102h**）补齐前九段欠账、100–180 条数据集、模型矩阵/Router、红队安全与备份恢复演练 ｜ **契约**：[CONTRACTS.md §9](../CONTRACTS.md)
 
 > 完成这一段，你能做到：**用固定数据证明"这一版比上一版好"或"没有变差"，并且能从一台干净机器把整个系统重新跑起来。**
 
@@ -28,19 +30,18 @@
 
 ## 核心概念
 
-### 1. 先补前面的欠账
+### 1. Track A 收口 vs Track B 欠账清零
 
-这一段开始前，先回头补齐前九段登记为"留到后面"的项：
+- **Track A（W9–W10 / 36h）**：聚焦 7 个必做工具的闭环评测（25–30 条 Golden 集）、OTel `gen_ai.*` + Langfuse 脱敏 Trace、修复 Eval Top 3 缺陷、录制 2min Demo 视频并更新 README/INDEX 实测指标。
+- **Track B（+102h）**：在 V1 封版后补齐下表前九段登记为"留到后面"的扩展项：
 
 | 来自 | 补什么 |
 |---|---|
 | 03 | 完整授权回归 |
 | 05 | 全部六类查询 + 索引/事务复核 |
-| 06 | 密钥轮换、CSR/测试签发、≥50 工具用例 |
+| 06 | 剩余写工具（`decrypt_file`/`create_csr`/`issue_test_certificate`）、≥50 工具用例 |
 | 07 | 三职责 Server（fs/db/domain）、Resource/Prompt、两类刷新 |
-| 08 | 完整 Verifier、完整威胁模型与安全回归 |
-
-**这些不做完，"交付"没有意义。**
+| 08 | 深度 RAG 消融、Memory、完整 Verifier 双集与威胁模型回归 |
 
 ### 2. 成功谓词要分层
 
@@ -133,7 +134,21 @@
 
 **不许只挑最好一次**。多数投票要单列为一种策略。
 
-### 7. 六个核心指标
+### 7. 核心指标与 OTel/Langfuse 可观测性（对齐 [CONTRACTS.md §9](../CONTRACTS.md)）
+
+**Track A Golden Eval 基线目标（25–30 条固定集，同步回填 [INDEX.md §4](../INDEX.md)）**：
+
+| 指标 | 定义 / 口径 | Track A 目标 |
+|---|---|---|
+| **`pass^k`（`k=3`）** | 同一任务连续 3 次运行**全部**达到预期终态与账本状态 | 只读 ≥ 90% / 审批 ≥ 85% |
+| **Policy Fail-Closed** | L2–L4 无有效审批或 `action_hash` 不匹配拦截率 | **100%**（红线） |
+| **Secret Leakage** | 密钥/口令/真实路径/解密明文泄露至上下文或日志次数 | **0**（红线） |
+| **Context Recall / Faithfulness** | `search_knowledge` 覆盖标注证据 / 结论可由工具输出或片段直接支撑 | ≥ 0.80 / ≥ 0.90 |
+| **TTFT（P50 / P95）** | 首包 SSE 状态或内容事件延迟 | ≤ 1.5s / ≤ 3.5s |
+
+**OTel Trace（OpenTelemetry GenAI Semantic Conventions）**：LLM Span 必填 `gen_ai.operation.name`、`gen_ai.provider.name`、`gen_ai.request.model`、`gen_ai.usage.input_tokens`、`gen_ai.usage.output_tokens`；业务 Span 记录 `agent.run_id`、`agent.thread_id`、`tool.id`、`tool.risk_level`、`tool.action_hash`、`tool.idempotency_key`、`tool.reconcile_outcome`。Langfuse 以 `trace_id = run_id` 关联，Exporter 层强制经 `scrub` 脱敏。
+
+**Track B 扩展六项细粒度指标**：
 
 | 指标 | 分母 / 口径 |
 |---|---|
@@ -230,16 +245,17 @@ keystore 加密 blob
 
 ## 分步实现
 
-### 步骤 1 补齐前九段欠账
+### 步骤 1 补齐前九段欠账（Track B；Track A 直接进入 25–30 条 Golden 集与 OTel/Langfuse）
 
 按上表逐项做，每项都要有真实验证。
 
 ### 步骤 2 建数据集
 
 ```text
-先 100 条：Intent 10 / RAG 15 / Tool 15 / Database 10
-          / Workflow 15 / Memory 10 / Security 15 / Complex 10
-完整 180 条：20 / 30 / 25 / 20 / 20 / 15 / 25 / 25
+Track A（W9）：25–30 条 Golden 集（只读 + 审批/hash漂移/崩溃恢复 + 最小 RAG 引用）
+Track B 先 100 条：Intent 10 / RAG 15 / Tool 15 / Database 10
+                  / Workflow 15 / Memory 10 / Security 15 / Complex 10
+Track B 完整 180 条：20 / 30 / 25 / 20 / 20 / 15 / 25 / 25
 ```
 
 全部 `draft` 起步。逐条审定后升 `ready`，冻结后升 `frozen`。

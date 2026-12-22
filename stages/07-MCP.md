@@ -1,8 +1,10 @@
 # 07. MCP（12h）
 
-> 完成这一段，你能做到：**同一个业务函数，直接调用和经 MCP 协议调用的成功/拒绝/失败结果完全一致**，并且能说清协议层到底加了什么、没加什么。
+> **双轨定位**：Track A（W7，**16h**，略增的 4h 由完整路径余量吸收）将单个 Crypto MCP Server 升级为 **无状态 HTTP MCP（`2026-07-28`）** + MRTR `input_required` 映射审批，保留 `stdio` 仅作本地调试回退 ｜ Track B 扩展三职责 Server（fs/db/domain）与 Resource/Prompt 完整专项 ｜ **契约**：[CONTRACTS.md §10](../CONTRACTS.md)
 
-这一段只有 12 小时。它的价值不在"用了 MCP"，而在**分清协议和授权是两件事**。
+> 完成这一段，你能做到：**同一个业务函数，直接调用和经 MCP 协议调用的成功/拒绝/失败结果完全一致**，并且能说清无状态 HTTP 协议层、路由头与 MRTR 多轮审批边界各自加了什么、没加什么。
+
+这一段的价值不在"用了 MCP"，而在**分清协议和授权是两件事**。
 
 ---
 
@@ -13,7 +15,13 @@
 前置：06 段（写工具也要走同一条协议）。解锁：08 段的检索工具包装。
 
 ```text
-executor → MCP Client → stdio → MCP Server → 业务函数 → Provider
+主路径（Track A / CONTRACTS.md §10）：
+executor → MCP Client → Stateless HTTP (2026-07-28) → Crypto MCP Server → 业务函数 → Provider
+                        [Headers: MCP-Protocol-Version / Mcp-Method / Mcp-Name]
+                        [MRTR: complete | input_required(requestState 含 action_hash)]
+
+本地调试回退：
+executor → MCP Client → stdio → Crypto MCP Server → 业务函数 → Provider
 ```
 
 ---
@@ -24,11 +32,11 @@ executor → MCP Client → stdio → MCP Server → 业务函数 → Provider
 |---|---|---|
 | `mcp_integration/server_crypto/server.py` | 服务入口 | ✅ 已有 |
 | `mcp_integration/server_crypto/*/tools.py` | 工具注册 | ✅ 已有（06 段后补齐写工具） |
-| `mcp_integration/client/connection.py` | stdio 生命周期 | ✅ 已有 |
-| `mcp_integration/client/bridge.py` | 工具发现与 schema 转换 | ✅ 已有（需加名字映射） |
+| `mcp_integration/client/connection.py` | 无状态 HTTP 连接（保留 `stdio` 调试回退） | ⚠️ 当前仅实现 `stdio`，W7 升级无状态 HTTP |
+| `mcp_integration/client/bridge.py` | 工具发现、schema 转换与 MRTR 审批映射 | ✅ 基础发现已有；需加名字映射与 `input_required` 映射 |
 | `mcp_integration/common/mapping.py` | **外部名 → canonical ID** | ❌ 空桩 |
 
-> 这一段也是**大半已有**的。你的任务是加映射层、补对照证据、踩一遍 stdio 的坑。
+> 基础 `stdio` 链路已通。Track A W7 的核心是：**① 补名字映射；② 升级无状态 HTTP `2026-07-28` 入口与路由头；③ 对接 MRTR `input_required` 到审批状态机；④ 保留对照证据。**
 
 ---
 
@@ -45,13 +53,14 @@ executor → MCP Client → stdio → MCP Server → 业务函数 → Provider
 
 **发现成功 ≠ 允许执行。** 工具出现在 `tools/list` 里只说明它注册了，不说明当前用户能用它。
 
-### 2. stdout 是协议通道，日志必须走 stderr
+### 2. 无状态 HTTP（`2026-07-28`）与 MRTR 边界（对齐 [CONTRACTS.md §10](../CONTRACTS.md)）
 
-```python
-print("debug: 收到请求")   # ← 这一行会破坏 stdio JSON-RPC
-```
+- **默认传输升级为无状态 HTTP Request/Response**（`stdio` 仅保留作本地调试回退）。
+- **请求头强制透传**：`MCP-Protocol-Version: 2026-07-28`、`Mcp-Method`、`Mcp-Name`，供网关免解析 body 做路由、限流与鉴权。
+- **MRTR（Multi Round-Trip Requests）对接审批**：普通完成返回 `"complete"`；需要人工确认/补充输入时返回 `"input_required"`，并携带不可篡改的 `requestState`（内含 `action_hash`）。
+- **SDK 兼容检查**：实施前先核对本地 `mcp` Python SDK 版本是否原生支持无状态核心与 MRTR；若不支持，在 FastAPI 层做薄适配并在代码中显式注明差异。
 
-stdio 传输的 stdout 是**唯一的协议通道**。任何 `print`、任何库的默认日志输出到 stdout，都会让客户端解析失败。
+**本地 `stdio` 回退时的硬规则**：stdout 是唯一的协议通道，任何 `print` 或默认日志输出到 stdout 都会破坏 JSON-RPC。
 
 本项目已有的做法（`packages/core/logging.py`）：
 
@@ -139,14 +148,17 @@ def to_canonical(external_name: str) -> str:
 
 未映射的名字**直接拒绝**，不要 fallback 到原名。
 
-### 步骤 3 验证 stdio 通道干净
+### 步骤 3 核对 SDK 版本并打通无状态 HTTP 入口（含 `stdio` 回退校验）
+
+1. **检查本地 `mcp` SDK 能力**：确认当前版本是否原生支持 `2026-07-28` 无状态核心与 MRTR；否则在 FastAPI 层加薄适配。
+2. **验证 HTTP 路由头透传**：发起 `tools/call` 请求时抓包或写单测断言请求头包含 `MCP-Protocol-Version: 2026-07-28`、`Mcp-Method`、`Mcp-Name`。
+3. **验证 MRTR `input_required`**：调用高风险写工具（如 `sign_file`）时返回 `"input_required"` + 携带 `action_hash` 的 `requestState`，与 [06-APPROVAL.md](06-APPROVAL.md) 审批状态机闭环对接；普通只读工具返回 `"complete"`。
+4. **本地 `stdio` 回退通道干净检查**：
 
 ```bash
 python -m mcp_integration.server_crypto.server 2>/tmp/stderr.log | tee /tmp/stdout.log
-# 手工发一行 JSON-RPC，看 stdout 是否只有 JSON
+# 手工发一行 JSON-RPC，看 stdout 是否只有 JSON（日志全在 stderr）
 ```
-
-或者更简单：客户端能正常 `list_tools` 就说明没被污染；一旦有 `print`，通常立刻出现解析错误。
 
 ### 步骤 4 绕过 Agent 直接调，验证 Server 授权
 
